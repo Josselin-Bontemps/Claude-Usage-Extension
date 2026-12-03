@@ -1,0 +1,12 @@
+{
+  "id": "lahnmifnmckcjdoaloiamjjdoohmklfb",
+  "version": "6.4.2.15",
+  "update_url": "https://raw.githubusercontent.com/Josselin-Bontemps/Claude-Usage-Extension/dist/update.xml",
+  "crx": "https://raw.githubusercontent.com/Josselin-Bontemps/Claude-Usage-Extension/dist/claude-usage-tracker-6.4.2.15.crx",
+  "zip": "https://raw.githubusercontent.com/Josselin-Bontemps/Claude-Usage-Extension/dist/claude-usage-tracker.zip",
+  "zip_sha256": "63a01992a158b61419b483e199488a90fc610583e91369c475a26feada5c91d5",
+  "electron_version": "6.4.2.15",
+  "electron_zip": "https://raw.githubusercontent.com/Josselin-Bontemps/Claude-Usage-Extension/dist/claude-usage-tracker-electron.zip",
+  "electron_zip_sha256": "ff061be3657e9e5c559a2955c4836e73ae21a8812f2300bbc97b51fb5c09abb1",
+  "source_commit": "381a1c1c9a594695c2a1dfc4bdf3e55c6a2e61c4"
+}
