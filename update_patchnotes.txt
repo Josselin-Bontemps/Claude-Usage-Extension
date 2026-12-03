@@ -1,2 +1,1 @@
-The tracker now comes in all 48 languages claude.ai offers: 38 new ones, including Chinese (Simplified and Traditional), Russian, Polish, Dutch, Turkish, Ukrainian, Vietnamese, Thai, Arabic and Hebrew. It follows your claude.ai language automatically, or pick one in the settings.
-The new translations are machine-made: if something reads wrong in your language, please open an issue on GitHub.
+The settings window and the tracker's other popups are no longer see-through in claude.ai's new layout
