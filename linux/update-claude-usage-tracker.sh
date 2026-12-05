@@ -22,9 +22,9 @@
 #      vérifie son empreinte SHA-256 et sa version, et l'extrait dans versions/<version> ;
 #   3. si aucune instance de la copie modifiée de Claude n'est ouverte, l'active : le lien current
 #      est remplacé d'un seul coup (rename) par un lien vers la nouvelle version. Sinon la version
-#      reste en attente (lien pending), une notification le signale, et elle est activée à la
-#      première vérification qui trouve Claude fermé (au plus 30 minutes après sa fermeture, ou à
-#      l'ouverture de session suivante) ;
+#      reste en attente (lien pending), une notification le signale, et un service systemd
+#      temporaire guette la fin du processus de Claude pour relancer aussitôt une vérification,
+#      qui active la version dès que Claude est fermé ;
 #   4. s'assure que web-extensions/usage-tracker est un lien vers current.
 #
 # Claude ne charge ses extensions qu'au démarrage : une nouvelle version sert au lancement suivant.
@@ -119,8 +119,11 @@ valid_version() {
 # instance a son dossier ~/.config/Claude-<nom>, où Electron place un lien SingletonLock vers
 # « <machine>-<pid> » tant qu'elle tourne. Un lien laissé par un plantage est écarté en vérifiant
 # le processus. L'application officielle (~/.config/Claude, sans tiret) n'est pas concernée.
+# Le PID trouvé est laissé dans RUNNING_PID (vide si le format du lien est inconnu).
+RUNNING_PID=""
 claude_running() {
     local lock target host pid
+    RUNNING_PID=""
     for lock in "$CONFIG_HOME"/Claude-*/SingletonLock; do
         target="$(readlink "$lock" 2> /dev/null)" || continue
         host="${target%-*}"
@@ -128,7 +131,7 @@ claude_running() {
         [ "$host" != "$target" ] || return 0              # format inconnu : considérée ouverte
         [ "$host" = "$(cat /proc/sys/kernel/hostname)" ] || return 0   # autre machine (dossier partagé)
         [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-        [ -d "/proc/$pid" ] && return 0
+        [ -d "/proc/$pid" ] && { RUNNING_PID="$pid"; return 0; }
     done
     return 1
 }
@@ -150,6 +153,36 @@ swap_link() {
 notify() {
     if command -v notify-send > /dev/null 2>&1; then
         notify-send --app-name="Claude Usage Tracker" "Claude Usage Tracker (local)" "$1" 2> /dev/null || true
+    fi
+}
+
+# Une version attend la fermeture de Claude : un service systemd temporaire (systemd-run) attend
+# la fin du processus RUNNING_PID, puis relance le script, qui active la version. Sans lui, la
+# version n'était activée que si un passage du timer tombait pendant que Claude était fermé, ce
+# qui n'arrive presque jamais quand Claude reste ouvert toute la session. Un service par PID :
+# s'il en existe déjà un, rien n'est fait. S'il disparaît (fin de session), le timer prend le
+# relais.
+watch_claude_exit() {
+    local unit var
+    local -a env=()
+    [ -n "$RUNNING_PID" ] || return 0
+    [ -z "${CUT_NO_SYSTEMD:-}" ] || return 0
+    command -v systemd-run > /dev/null 2>&1 || return 0
+    unit="$UNIT_NAME-wait-$RUNNING_PID"
+    systemctl --user is-active --quiet "$unit.service" 2> /dev/null && return 0
+    # Le service ne reçoit pas l'environnement de ce shell : les dossiers choisis le suivent.
+    for var in XDG_DATA_HOME XDG_CONFIG_HOME CUT_ROOT CUT_LAUNCHER_DIR CUT_INFO_URL CUT_UNIT_DIR; do
+        [ -z "${!var:-}" ] || env+=("--setenv=$var=${!var}")
+    done
+    # tail --pid rend la main quand le processus se termine ; les 3 secondes laissent à Electron le
+    # temps de retirer son SingletonLock.
+    if systemd-run --user --quiet --collect --unit="$unit" "${env[@]}" \
+        --description="Active Claude Usage Tracker (local) à la fermeture de Claude" \
+        /bin/sh -c 'tail -s 5 --pid="$1" -f /dev/null; sleep 3; exec "$2"' sh \
+        "$RUNNING_PID" "$ROOT/$SCRIPT_NAME" > /dev/null 2>&1; then
+        log "Activation programmée à la fermeture de Claude (processus $RUNNING_PID)."
+    else
+        log "Impossible de guetter la fermeture de Claude : activation au premier passage du timer qui le trouve fermé." ATTENTION
     fi
 }
 
@@ -307,6 +340,7 @@ check() {
                 log "Claude est ouvert : la version $version sera activée à la prochaine vérification, Claude fermé."
                 notify "La version $version est prête. Elle sera activée une fois Claude fermé, puis servira au lancement suivant."
             fi
+            watch_claude_exit
         else
             swap_link "$CURRENT_LINK" "versions/$version"
             rm -f "$PENDING_LINK"
@@ -388,6 +422,7 @@ do_uninstall() {
     fi
     if [ -z "${CUT_NO_SYSTEMD:-}" ]; then
         systemctl --user disable --now "$UNIT_NAME.timer" > /dev/null 2>&1 || true
+        systemctl --user stop "$UNIT_NAME-wait-*.service" > /dev/null 2>&1 || true
     fi
     rm -f "$UNIT_DIR/$UNIT_NAME.timer" "$UNIT_DIR/$UNIT_NAME.service"
     if [ -z "${CUT_NO_SYSTEMD:-}" ]; then
