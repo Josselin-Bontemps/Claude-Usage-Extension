@@ -1133,5 +1133,15 @@ if (isElectron) {
 		refreshAllTabsUsage();
 		return true;
 	});
+
+	// Keep the worker alive. Electron stops an idle extension worker after about 30 seconds, like
+	// Chromium, and starts it again on the next message - around 20 times an hour here. Now and then
+	// that restart fails, and from then on every message gets "Receiving end does not exist" until the
+	// app is relaunched: the bar sits on "Resetting..." after the next reset and never updates again.
+	// Calling an extension API resets the idle timer, so the worker is never stopped to begin with.
+	const KEEPALIVE_INTERVAL_MS = 20 * 1000;
+	setInterval(() => {
+		browser.runtime.getPlatformInfo().catch(() => { });
+	}, KEEPALIVE_INTERVAL_MS);
 }
 //#endregion
