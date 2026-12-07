@@ -1,3 +1,1 @@
-Session usage shows again on accounts still on claude.ai's older chat layout (free plan included), after claude.ai changed the address messages are sent to
-Phones: the sidebar usage block no longer overlaps the chat list
-Removed the stray divider lines under the sidebar links
+Free plan: the sidebar again says to send a message when your session usage isn't known yet, instead of showing the weekly limit in its place
