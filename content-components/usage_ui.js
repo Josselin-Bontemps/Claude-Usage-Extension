@@ -9,6 +9,18 @@ const EXPIRY_GRACE_MS = 60 * 1000;			// how far past the reset before we ask at 
 const EXPIRY_RETRY_BASE_MS = 30 * 1000;		// first retry delay, doubling per attempt
 const EXPIRY_RETRY_MAX_MS = 5 * 60 * 1000;	// ceiling for that backoff
 
+// Put a bar's pace marker where the limit's window is up to (see UsageData.getWindowElapsed), or
+// hide it when there is no window to measure, and turn the bar amber while the limit is ahead of
+// pace. Cheap, so it rides the once-a-second reset tick: the window moves on with time alone.
+function renderPaceMarker(progressBar, usageData, limitKey) {
+	const elapsed = limitKey ? usageData.getWindowElapsed(limitKey) : null;
+	if (elapsed === null) {
+		progressBar.clearMarker();
+		return;
+	}
+	progressBar.setMarker(elapsed, localize('usage.marker_elapsed', { pct: elapsed.toFixed(0) }), usageData.isAheadOfPace(limitKey));
+}
+
 // Usage section with multiple limit bars
 class UsageSection {
 	constructor() {
@@ -101,7 +113,7 @@ class UsageSection {
 				barsContainer.appendChild(barElements.row);
 			}
 
-			const { percentage, resetTime, progressBar } = barElements;
+			const { percentage, progressBar } = barElements;
 
 			progressBar.updateProgress(limit.percentage, 100);
 
@@ -115,13 +127,10 @@ class UsageSection {
 				progressBar.tooltip.updateText(localize('usage.tooltip_pct_used', { pct: limit.percentage.toFixed(0) }));
 			}
 
-			progressBar.setElapsed(limitElapsedFraction(limit.key, limit.resetsAt));
-
-			const color = limit.percentage >= CONFIG.WARNING_THRESHOLD * 100 ? RED_WARNING : BLUE_HIGHLIGHT;
+			const color = warningColor(limit.percentage);
 			percentage.textContent = `${limit.percentage.toFixed(0)}%`;
 			percentage.style.color = color;
 
-			resetTime.innerHTML = this.formatResetTime(limit.resetsAt);
 		}
 
 		// Extra usage bar (shown whenever extra usage is set up, even before limits are maxed —
@@ -147,7 +156,7 @@ class UsageSection {
 			const totalDollars = (effectiveTotal / 100).toFixed(2);
 			progressBar.tooltip.updateText(localize('usage.tooltip_dollars', { used: usedDollars, total: totalDollars }));
 
-			const color = pct >= CONFIG.WARNING_THRESHOLD * 100 ? RED_WARNING : BLUE_HIGHLIGHT;
+			const color = warningColor(pct);
 			percentage.textContent = `${pct.toFixed(0)}%`;
 			percentage.style.color = color;
 
@@ -168,6 +177,7 @@ class UsageSection {
 			barsContainer.appendChild(this.limitBars.get(key).row);
 		}
 
+		this.renderResetTimes(usageData);
 		this.renderNotice(usageData);
 	}
 
@@ -226,21 +236,8 @@ class UsageSection {
 
 	formatResetTime(timestamp) {
 		if (!timestamp) return '';
-		const diff = timestamp - Date.now();
-		if (diff <= 0) return `<span style="color: ${SUCCESS_GREEN}">${localize('common.resetting')}</span>`;
-
-		const hours = Math.floor(diff / (1000 * 60 * 60));
-		const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-
-		if (hours >= 24) {
-			const days = Math.floor(hours / 24);
-			const remainingHours = hours % 24;
-			return `⏱ ${localize('time.dh', { d: days, h: remainingHours })}`;
-		}
-		if (hours === 0) {
-			return `⏱ ${localize('time.m', { m: minutes })}`;
-		}
-		return `⏱ ${localize('time.hm', { h: hours, m: minutes })}`;
+		if (timestamp <= Date.now()) return `<span style="color: ${SUCCESS_GREEN}">${localize('common.resetting')}</span>`;
+		return `⏱ ${formatCountdown(timestamp)}`;
 	}
 
 	renderResetTimes(usageData) {
@@ -250,7 +247,7 @@ class UsageSection {
 			const barElements = this.limitBars.get(limit.key);
 			if (barElements) {
 				barElements.resetTime.innerHTML = this.formatResetTime(limit.resetsAt);
-				barElements.progressBar.setElapsed(limitElapsedFraction(limit.key, limit.resetsAt));
+				renderPaceMarker(barElements.progressBar, usageData, limit.key);
 			}
 		}
 	}
@@ -599,7 +596,7 @@ class UsageUI {
 		if (!usageData) return;
 
 		// Read the picker directly rather than this.state.currentModel, which stays null until
-		// checkModelChange() first polls (up to 1s after mount). Reused for the weekly marker below.
+		// checkModelChange() first polls (up to 1s after mount).
 		const modelSelector = document.querySelector(SELECTORS.MODEL_SELECTOR);
 		const modelName = modelSelector?.textContent?.trim() || null;
 
@@ -607,12 +604,16 @@ class UsageUI {
 		// setChatUsageVisible() and renderResetTimes() as well, so all three agree on it.
 		const primary = usageData.getPrimaryLimit(modelName);
 		this.chatPrimaryKey = primary?.key ?? null;
+		// The limit the chat bar's pace marker follows, also read by the per-second tick
+		// (renderResetTimes); null whenever the bar carries no marker.
+		this.chatMarkerKey = null;
 
 		// Nothing to price this against (the free plan, where /usage reports no limits at all).
 		// Returning here without touching the DOM would leave whatever was last written on screen:
 		// that is how a free account ended up showing a stale "Session: 2%" - set by an SSE partial
 		// a moment earlier - next to "Reset in: Not set". Hide the usage half outright instead.
-		const hasUsage = !!primary || usageData.isSpendingCredits(modelName);
+		const showsCredits = usageData.isSpendingCredits(modelName);
+		const hasUsage = !!primary || showsCredits;
 		this.setChatUsageVisible(hasUsage);
 		if (!hasUsage) return;
 
@@ -624,12 +625,12 @@ class UsageUI {
 		// Show extra usage instead of the session bar whenever credits are what's being spent —
 		// either the plan limits are maxed, or the selected model is credit-funded (e.g. Fable
 		// on a tier where it has no plan-scoped weekly limit).
-		if (usageData.isSpendingCredits(modelName)) {
+		if (showsCredits) {
 			const effectiveTotal = usageData.getExtraUsageEffectiveTotal();
 			const used = usageData.extraUsage.usedCredits;
 			const pct = effectiveTotal > 0 ? (used / effectiveTotal) * 100 : 0;
 
-			const color = pct >= CONFIG.WARNING_THRESHOLD * 100 ? RED_WARNING : BLUE_HIGHLIGHT;
+			const color = warningColor(pct);
 			usageDisplay.innerHTML = `${localize('usage.extra_inline')} <span class="ut-statline-pct" style="color: ${color}">${pct.toFixed(0)}%</span>`;
 			peakIndicator.style.display = 'none';
 
@@ -639,8 +640,7 @@ class UsageUI {
 				const usedDollars = (used / 100).toFixed(2);
 				const totalDollars = (effectiveTotal / 100).toFixed(2);
 				progressBar.tooltip.updateText(localize('usage.tooltip_dollars', { used: usedDollars, total: totalDollars }));
-				progressBar.clearMarker();
-				progressBar.clearElapsed();
+				progressBar.clearMarker(); // a credits bar has no window
 			}
 
 			// Show the primary limit's reset time (still relevant — when it resets, the user goes back
@@ -652,7 +652,7 @@ class UsageUI {
 		// Normal display: the session, or the binding weekly limit on a plan without one
 		const pct = primary.percentage;
 		const label = isSession ? localize('usage.session_inline') : this.usageSection.getLimitLabel(primary.key);
-		const color = pct >= CONFIG.WARNING_THRESHOLD * 100 ? RED_WARNING : BLUE_HIGHLIGHT;
+		const color = warningColor(pct);
 		usageDisplay.innerHTML = `${label} <span class="ut-statline-pct" style="color: ${color}">${pct.toFixed(0)}%</span>`;
 		// Peak hours shrink the session cap only, so the indicator means nothing beside a weekly bar.
 		const peak = isSession && isPeakHours();
@@ -671,19 +671,9 @@ class UsageUI {
 			} else {
 				progressBar.tooltip.updateText(localize('usage.tooltip_pct_used', { pct: pct.toFixed(0) }));
 			}
-			progressBar.setElapsed(limitElapsedFraction(primary.key, primary.resetsAt));
 
-			// Weekly marker (filter by current model). Only on a session bar: when the bar already
-			// is the binding weekly limit, the marker would sit exactly on its own fill.
-			const weeklyLimit = isSession ? usageData.getBindingWeeklyLimit(modelName) : null;
-			if (weeklyLimit) {
-				const markerKeys = { weekly: 'usage.marker_all', sonnetWeekly: 'usage.marker_sonnet', opusWeekly: 'usage.marker_opus', fableWeekly: 'usage.marker_fable' };
-				const markerName = markerKeys[weeklyLimit.key] ? localize(markerKeys[weeklyLimit.key]) : localize('usage.marker_fallback');
-				const markerLabel = `${markerName}: ${weeklyLimit.percentage.toFixed(0)}%`;
-				progressBar.setMarker(weeklyLimit.percentage, markerLabel);
-			} else {
-				progressBar.clearMarker();
-			}
+			this.chatMarkerKey = primary.key;
+			renderPaceMarker(progressBar, usageData, primary.key);
 		}
 
 		// Reset time (primary limit)
@@ -700,18 +690,9 @@ class UsageUI {
 		// Chat area. Skipped with no primary limit: this runs every second and would otherwise keep
 		// writing "Reset in: Not set" into the display renderChatArea() hid.
 		if (!this.chatPrimaryKey) return;
-		this.elements.chat.resetDisplay.innerHTML = getResetTimeHTML(usageData.getResetInfo(this.chatPrimaryKey));
-
-		// Same model read as renderChatArea(): while credits are being spent the bar shows them, and
-		// the primary limit's elapsed time doesn't apply to it. Otherwise the marker follows the limit
-		// the bar shows (the session, or the binding weekly limit on a plan without one).
-		const chatBar = this.elements.chat.progressBar;
-		if (chatBar && !isMobileLayout()) {
-			const modelName = document.querySelector(SELECTORS.MODEL_SELECTOR)?.textContent?.trim() || null;
-			const primary = usageData.getPrimaryLimit(modelName);
-			if (!primary || usageData.isSpendingCredits(modelName)) chatBar.clearElapsed();
-			else chatBar.setElapsed(limitElapsedFraction(primary.key, primary.resetsAt));
-		}
+		const { resetDisplay, progressBar } = this.elements.chat;
+		resetDisplay.innerHTML = getResetTimeHTML(usageData.getResetInfo(this.chatPrimaryKey));
+		if (progressBar && this.chatMarkerKey) renderPaceMarker(progressBar, usageData, this.chatMarkerKey);
 	}
 
 	// ========== MESSAGE HANDLERS ==========

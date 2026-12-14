@@ -3,7 +3,13 @@
 // Constants
 const BLUE_HIGHLIGHT = "#2c84db";
 const RED_WARNING = "#de2929";
+const AMBER_WARNING = "#f59e0b";
 const SUCCESS_GREEN = "#22c55e";
+
+// A usage percentage's color: red from the warning threshold up, blue below it.
+function warningColor(pct) {
+	return pct >= CONFIG.WARNING_THRESHOLD * 100 ? RED_WARNING : BLUE_HIGHLIGHT;
+}
 
 const SELECTORS = {
 	MODEL_PICKER: '[data-testid="model-selector-dropdown"]',
@@ -252,26 +258,21 @@ function getResetTimeHTML(timeInfo) {
 		return `${prefix} <span>${localize('reset.not_set')}</span>`;
 	}
 
-	const now = Date.now();
-	const diff = timeInfo.timestamp - now;
+	return `${prefix} <span style="color: ${BLUE_HIGHLIGHT}">${formatCountdown(timeInfo.timestamp)}</span>`;
+}
 
-	// Convert to seconds and round to nearest minute
-	const totalMinutes = Math.round(diff / (1000 * 60));
-
-	if (totalMinutes === 0) {
-		return `${prefix} <span style="color: ${BLUE_HIGHLIGHT}">${localize('reset.under_1m')}</span>`;
-	}
+// Time from now until `timestamp`, to the minute: "1d 4h", "2h 5m", "12m", or "<1m".
+function formatCountdown(timestamp) {
+	const totalMinutes = Math.round((timestamp - Date.now()) / (1000 * 60));
+	if (totalMinutes <= 0) return localize('reset.under_1m');
 
 	const hours = Math.floor(totalMinutes / 60);
 	const minutes = totalMinutes % 60;
 
 	// Days only matter for a weekly countdown (the stat line on a plan with no session limit).
-	let timeString;
-	if (hours >= 24) timeString = localize('time.dh', { d: Math.floor(hours / 24), h: hours % 24 });
-	else if (hours > 0) timeString = localize('time.hm', { h: hours, m: minutes });
-	else timeString = localize('time.m', { m: totalMinutes });
-
-	return `${prefix} <span style="color: ${BLUE_HIGHLIGHT}">${timeString}</span>`;
+	if (hours >= 24) return localize('time.dh', { d: Math.floor(hours / 24), h: hours % 24 });
+	if (hours > 0) return localize('time.hm', { h: hours, m: minutes });
+	return localize('time.m', { m: totalMinutes });
 }
 
 // Progress bar component
@@ -292,84 +293,60 @@ class ProgressBar {
 
 		this.bar = document.createElement('div');
 		this.bar.className = 'ut-progress-bar';
-		this.bar.style.background = BLUE_HIGHLIGHT;
+		this.nearLimit = false;
+		this.ahead = false;
+		this.paint();
 
 		this.track.appendChild(this.bar);
 		this.container.appendChild(this.track);
 		this.container.style.cursor = 'help';
 		this.tooltip = createClaudeTooltip(this.container, '');
-
-		// The elapsed-time line rides along with whatever text the bar's tooltip is given, so the
-		// bar keeps a single tooltip instead of a second one fighting it for the same spot.
-		this.tooltipText = '';
-		this.elapsedText = '';
-		const setTooltipText = this.tooltip.updateText;
-		this.renderTooltip = () => setTooltipText(this.elapsedText ? `${this.tooltipText}\n${this.elapsedText}` : this.tooltipText);
-		this.tooltip.updateText = (text) => {
-			this.tooltipText = text;
-			this.renderTooltip();
-		};
-	}
-
-	// Elapsed share of the limit's window (0 to 1), drawn as a thin white line. Null hides it.
-	setElapsed(fraction) {
-		if (fraction == null) {
-			this.clearElapsed();
-			return;
-		}
-		if (!this.elapsedMarker) {
-			this.elapsedMarker = document.createElement('div');
-			this.elapsedMarker.className = 'ut-elapsed-marker';
-			this.track.appendChild(this.elapsedMarker);
-		}
-		const pct = fraction * 100;
-		this.elapsedMarker.style.left = `${pct}%`;
-		this.elapsedMarker.style.display = 'block';
-		const text = localize('usage.tooltip_elapsed', { pct: pct.toFixed(0) });
-		if (text !== this.elapsedText) {
-			this.elapsedText = text;
-			this.renderTooltip();
-		}
-	}
-
-	clearElapsed() {
-		if (this.elapsedMarker) this.elapsedMarker.style.display = 'none';
-		if (this.elapsedText) {
-			this.elapsedText = '';
-			this.renderTooltip();
-		}
 	}
 
 	updateProgress(total, maxTokens) {
 		const percentage = (total / maxTokens) * 100;
 		this.bar.style.width = `${Math.min(percentage, 100)}%`;
-		this.bar.style.background = total >= maxTokens * CONFIG.WARNING.PERCENT_THRESHOLD ? RED_WARNING : BLUE_HIGHLIGHT;
+		this.nearLimit = total >= maxTokens * CONFIG.WARNING.PERCENT_THRESHOLD;
+		this.paint();
 		this.tooltip.updateText(localize('usage.bar_credits', { used: fmtNum(total), total: fmtNum(maxTokens), pct: percentage.toFixed(1) }));
 	}
 
-	setMarker(percentage, label) {
+	// Red near the limit, amber when ahead of pace (see setMarker), blue otherwise. Remembers the
+	// color it wrote: style.background reads back as rgb(), never equal to the hex constants.
+	paint() {
+		const color = this.nearLimit ? RED_WARNING : this.ahead ? AMBER_WARNING : BLUE_HIGHLIGHT;
+		if (color === this.color) return;
+		this.color = color;
+		this.bar.style.background = color;
+	}
+
+	// The pace marker: where usage would be if the window were spent evenly (see
+	// UsageData.getWindowElapsed). A tick through the track, like claude.ai's usage page draws.
+	// `ahead` (UsageData.isAheadOfPace) turns the bar amber; a bar without a marker never is.
+	setMarker(percentage, label, ahead = false) {
+		this.ahead = ahead;
+		this.paint();
 		if (!this.marker) {
 			this.marker = document.createElement('div');
-			this.marker.className = 'ut-weekly-marker';
-			this.marker.style.setProperty('--marker-color', RED_WARNING);
-			this.container.style.paddingTop = '10px';
-			this.container.style.marginTop = '-10px';
+			this.marker.className = 'ut-pace-marker';
 			this.container.appendChild(this.marker);
-
-			this.marker.style.cursor = 'help';
 			this.markerTooltip = createClaudeTooltip(this.marker, '');
 		}
-		this.marker.style.left = `${Math.min(percentage, 100)}%`;
+		// Called every second; a weekly window moves far less than a pixel a tick, so only write
+		// what visibly changed.
+		const left = `${Math.min(percentage, 100).toFixed(1)}%`;
+		if (this.marker.style.left !== left) this.marker.style.left = left;
 		this.marker.style.display = 'block';
-		if (label) this.markerTooltip.updateText(label);
+		if (label && label !== this.markerLabel) {
+			this.markerLabel = label;
+			this.markerTooltip.updateText(label);
+		}
 	}
 
 	clearMarker() {
-		if (this.marker) {
-			this.marker.style.display = 'none';
-			this.container.style.paddingTop = '';
-			this.container.style.marginTop = '';
-		}
+		if (this.marker) this.marker.style.display = 'none';
+		this.ahead = false;
+		this.paint();
 	}
 }
 
@@ -460,6 +437,15 @@ function childContaining(parent, el) {
 }
 
 function getSidebarDesktopAnchor() {
+	// The kf-nav sidebar (2026-12): the dframe <aside> stays mounted but display: none, and the
+	// visible sidebar is .kf-nav, whose rows column holds Pinned, Sections and Recents (.kn-history).
+	// Sit above the recents, as in the dframe layout.
+	const kfRows = firstVisible('.kf-nav .kf-rows');
+	if (kfRows) {
+		const recents = kfRows.querySelector(':scope > .kn-history');
+		return { parent: kfRows, referenceNode: recents, classes: { add: ['shrink-0'] } };
+	}
+
 	// The scroll area is a child of the sidebar body, or (the issue #190 variant) the same element.
 	const navScroll = document.querySelector('.dframe-sidebar-body.dframe-nav-scroll, .dframe-sidebar-body .dframe-nav-scroll');
 	if (!navScroll) return null;
@@ -520,8 +506,8 @@ function getChatAreaRegularAnchor() {
 	// closest() from the picker walks past the box and false-matches the whole page column,
 	// stranding the stat line at the bottom of the page. Resolve from the input instead and sit
 	// after the flow child, which stacks the line inside the box beneath the input in both views.
-	// claude.ai/code's composer is the same box around its own input. paddingTop keeps the weekly
-	// marker's triangle (8px above the bar) off the controls row's buttons (Chat/Cowork on Free).
+	// claude.ai/code's composer is the same box around its own input. paddingTop keeps the pace
+	// marker's tick (3px above the bar) off the controls row's buttons (Chat/Cowork on Free).
 	// The box is matched by its `rounded-composer` shape, not its colour: the background token
 	// changed from bg-surface-3 to bg-surface-popover (2026-11) and hid the line. bg-surface-3 is
 	// kept for clients still on the older build.

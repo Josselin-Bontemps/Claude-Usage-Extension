@@ -6,6 +6,12 @@ const TITLE_OVERFLOW_GRACE_MS = 1500;
 const MESSAGES_LEFT_CAP = 1000;
 
 // Length UI actor - handles all conversation-related displays
+// What an outlook puts on the stat line, minus the run-out countdown (advanced in place): its kind
+// and the weekly figure, whose presence depends on the selected model, not only on data.
+function outlookSignature(outlook) {
+	return outlook ? `${outlook.kind}:${outlook.weekly ?? ''}` : null;
+}
+
 class LengthUI {
 	constructor() {
 		// State
@@ -17,6 +23,7 @@ class LengthUI {
 			currentEffortLabel: null,
 			nextMessageCost: null,
 			cachedUntilTimestamp: null,
+			outlookShown: null, // what the stat line's outlook shows (see outlookSignature / tickOutlook)
 			mobileLayout: null,
 		};
 
@@ -161,7 +168,7 @@ class LengthUI {
 			max: createClaudeTooltip(titleArea.max, ''), // its text depends on the chat: see renderCostAndLength
 			cost: createClaudeTooltip(titleArea.cost, localize('length.tooltip_cost')),
 			cached: createClaudeTooltip(titleArea.cached, localize('length.tooltip_cached')),
-			estimate: createClaudeTooltip(statLine.estimate, localize('length.tooltip_estimate')),
+			estimate: createClaudeTooltip(statLine.estimate, ''), // its text depends on what's shown: see renderEstimate
 		};
 	}
 
@@ -411,55 +418,80 @@ class LengthUI {
 
 	renderEstimate() {
 		const { estimate } = this.elements.statLine;
-
-		if (isCodePage()) {
-			estimate.innerHTML = '';
-			return;
-		}
-
-		const { usageData, conversationData, currentModelVersion, currentEffortLabel } = this.state;
 		const currentModel = this.effectiveModel();
+		const outlook = this.currentOutlook();
+		this.state.outlookShown = outlookSignature(outlook);
+		const tooltip = this.elements.tooltips.estimate;
 
-		// No limits reported at all (the free plan) - there is nothing to divide the cost into, and
-		// a lone "Messages left: N/A" beside the hidden usage bar reads as breakage. Drop it. Same for
-		// a free account still waiting on its session: the free plan has no weekly cap to estimate from.
-		if (usageData?.hasNoReportedUsage() || usageData?.isAwaitingFreeSession()) {
-			estimate.innerHTML = '';
-			return;
-		}
-
-		const msgPrefix = isMobileLayout() ? localize('length.msgs_left_mobile') : localize('length.msgs_left_desktop');
-
-		if (!getCurrentConversationId() || !usageData || !conversationData) {
-			estimate.innerHTML = `${msgPrefix} <span>${localize('common.na')}</span>`;
-			return;
-		}
-
-		const messageCost = conversationData.getWeightedFutureCost(currentModel, currentModelVersion, currentEffortLabel);
-		const limiting = usageData.getLimitingFactor(messageCost);
-
-		// Estimate from dollars when credits are what's actually being spent — either the regular
-		// limits are exhausted, or the model is credit-funded (in which case `limiting` reports a
-		// healthy plan limit the message will never consume).
-		const spendingCredits = usageData.isSpendingCredits(currentModel);
-		if ((spendingCredits || !limiting || limiting.messagesLeft <= 0) && usageData.hasExtraUsage()) {
-			const costPerMessageDollars = this.extraUsageDollars(conversationData, currentModel, currentModelVersion, currentEffortLabel);
-
-			if (costPerMessageDollars > 0) {
-				const remainingDollars = usageData.getExtraUsageRemaining() / 100;
-				estimate.innerHTML = `${msgPrefix} ${this.messagesLeftHTML(remainingDollars / costPerMessageDollars)}`;
+		switch (outlook?.kind) {
+			case 'credits':
+				tooltip.updateText(localize('length.tooltip_estimate'));
+				estimate.innerHTML = this.creditsMessagesLeftHTML(currentModel);
+				return;
+			case 'runOut': {
+				tooltip.updateText(localize('length.tooltip_run_out'));
+				// The span tickOutlook advances in place.
+				const time = `<span class="ut-runout-time">${formatCountdown(outlook.at)}</span>`;
+				estimate.innerHTML = outlook.weekly === null
+					? `${localize('length.run_out_prefix')} <span style="color: ${RED_WARNING}">${time}</span>`
+					: this.weeklyOutlookHTML(outlook.weekly, RED_WARNING, localize('length.runs_out_in', { time }));
 				return;
 			}
+			case 'onTrack':
+				tooltip.updateText(localize('length.tooltip_on_track'));
+				estimate.innerHTML = this.weeklyOutlookHTML(outlook.weekly, SUCCESS_GREEN, localize('length.on_track'));
+				return;
+			default:
+				estimate.innerHTML = '';
 		}
+	}
 
-		// Regular limits estimate — skipped for a credit-funded model, whose messages don't draw
-		// on the plan limits at all, so falling back to them would report a plausible but wrong number.
-		if (!usageData.isModelCreditFunded(currentModel) && limiting && limiting.messagesLeft > 0) {
-			estimate.innerHTML = `${msgPrefix} ${this.messagesLeftHTML(limiting.messagesLeft)}`;
+	// The weekly projection's `text` in `color`: alone where the line's own limit is the weekly one
+	// (`weekly` null), otherwise "Weekly: 22% (On track)", naming the limit it is about.
+	weeklyOutlookHTML(weekly, color, text) {
+		const status = `<span style="color: ${color}">${text}</span>`;
+		if (weekly === null) return status;
+		const pct = `<span style="color: ${warningColor(weekly)}">${weekly.toFixed(0)}%</span>`;
+		return `${localize('usage.label_weekly')} ${pct} ${localize('length.outlook_brackets', { outlook: status })}`;
+	}
+
+	// Spending usage credits: how many messages the remaining balance buys at this conversation's
+	// cost. Real figures on both sides (balance, priced message), unlike a plan-limit estimate.
+	creditsMessagesLeftHTML(currentModel) {
+		const { usageData, conversationData, currentModelVersion, currentEffortLabel } = this.state;
+		const msgPrefix = isMobileLayout() ? localize('length.msgs_left_mobile') : localize('length.msgs_left_desktop');
+		const costPerMessageDollars = conversationData && getCurrentConversationId()
+			? this.extraUsageDollars(conversationData, currentModel, currentModelVersion, currentEffortLabel)
+			: 0;
+		return costPerMessageDollars > 0
+			? `${msgPrefix} ${this.messagesLeftHTML(usageData.getExtraUsageRemaining() / 100 / costPerMessageDollars)}`
+			: `${msgPrefix} <span>${localize('common.na')}</span>`;
+	}
+
+	// On /code there is no message to price and the usage line stands alone. A phone has room for one
+	// limit only, the line's own, so where the line is about another limit the weekly projection goes:
+	// all but a run-out warning, which stays in its plain form (no "Weekly: N%").
+	currentOutlook() {
+		const { usageData } = this.state;
+		if (isCodePage() || !usageData) return null;
+		const outlook = usageData.getStatOutlook(this.effectiveModel());
+		if (outlook?.weekly == null || !isMobileLayout()) return outlook;
+		return outlook.kind === 'runOut' ? { ...outlook, weekly: null } : null;
+	}
+
+	// Once a second: re-render when what is shown changes without a data update (the layout turning
+	// mobile, or a move to /code), otherwise just advance the run-out countdown in place, like
+	// renderCachedTime does for the cache.
+	tickOutlook() {
+		const outlook = this.currentOutlook();
+		if (outlookSignature(outlook) !== this.state.outlookShown) {
+			this.renderEstimate();
 			return;
 		}
-
-		estimate.innerHTML = `${msgPrefix} <span>${localize('common.na')}</span>`;
+		if (outlook?.kind !== 'runOut') return;
+		const span = this.elements.statLine.estimate.querySelector('.ut-runout-time');
+		const text = formatCountdown(outlook.at);
+		if (span && span.textContent !== text) span.textContent = text;
 	}
 
 	// Whole messages in the user's number format; a decimal only below 10, where it still says
@@ -577,6 +609,7 @@ class LengthUI {
 					this.state.mobileLayout = mobileLayout;
 					this.renderTitleContainer();
 				}
+				this.tickOutlook();
 				const cacheExpired = this.renderCachedTime();
 				if (cacheExpired && this.state.conversationData?.conversationId) {
 					// Request fresh data since futureCost needs recalculating without cache
