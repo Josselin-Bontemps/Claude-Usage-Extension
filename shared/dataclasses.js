@@ -37,16 +37,8 @@ export function isPeakHours(date = new Date()) {
 	return Number(hour) >= PEAK_START_HOUR && Number(hour) < PEAK_END_HOUR;
 }
 
-// Length of each limit's window, used to place the elapsed-time marker on its bar.
-const LIMIT_WINDOW_MS = {
-	session: 5 * 60 * 60 * 1000,
-	weekly: 7 * 24 * 60 * 60 * 1000,
-	sonnetWeekly: 7 * 24 * 60 * 60 * 1000,
-	opusWeekly: 7 * 24 * 60 * 60 * 1000,
-	fableWeekly: 7 * 24 * 60 * 60 * 1000,
-};
-
-// Share (0 to 1) of a limit's window already elapsed, from its reset time. Null when the limit has
+// Share (0 to 1) of a limit's window already elapsed, from its reset time. Only the popup uses it
+// (the bars on the page use UsageData.getWindowElapsed). Null when the limit has
 // no known window, no reset time, has already reset, or resets further away than its window allows
 // (5% slack covers clock drift between claude.ai and this machine).
 export function limitElapsedFraction(limitKey, resetsAt, now = Date.now()) {
@@ -106,15 +98,19 @@ export function defaultModelForTier(subscriptionTier) {
 	return modelFamilyFromVersion(defaultModelVersionForTier(subscriptionTier));
 }
 
-// A missing cap is a standing condition, not an event - getLimitingFactor re-derives it on every
-// usage update - so warn once per tier/limit rather than on every pass.
-const warnedMissingCaps = new Set();
-function warnMissingCapOnce(subscriptionTier, limitKey) {
-	const key = `${subscriptionTier}:${limitKey}`;
-	if (warnedMissingCaps.has(key)) return;
-	warnedMissingCaps.add(key);
-	console.warn(`No ESTIMATED_CAPS entry for ${key} - this limit is excluded from the messages-left estimate`);
-}
+// Window length of each limit, for the pace marker. Same figures claude.ai's usage page uses
+// (session 300 min, weekly 10080 min); extra usage has no window.
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+// Percentage points a limit may run ahead of its window before its bar turns amber. Keeps a fresh
+// window from flagging on its first message (a few % used with almost no time gone).
+const AHEAD_OF_PACE_MARGIN = 5;
+const LIMIT_WINDOW_MS = {
+	session: 5 * 60 * 60 * 1000,
+	weekly: WEEK_MS,
+	sonnetWeekly: WEEK_MS,
+	opusWeekly: WEEK_MS,
+	fableWeekly: WEEK_MS,
+};
 
 export class UsageData {
 	constructor(data = {}) {
@@ -136,6 +132,10 @@ export class UsageData {
 		// the real default (on for new installs, off for installs that predate the choice).
 		this.extraUsageAgainstLimit = data.extraUsageAgainstLimit === true;
 		this.orgId = data.orgId || null;
+		// claude.ai's weekly pace projection, from /usage?pace=1: { state, runsOutAt }, or null when
+		// the server sent none. It is about weekly_all only (the usage page reads it against that
+		// limit and nothing else), and runsOutAt is only set in the heads_up state.
+		this.pace = data.pace || null;
 	}
 
 	static fromAPIResponse(apiResponse, subscriptionTier, creditsResponse = null) {
@@ -185,11 +185,18 @@ export class UsageData {
 		// (spend.balance is NOT the credit balance — it reads null even when credits exist.)
 		const creditBalance = creditsResponse?.amount ?? null;
 
+		// States: zero, fresh, early, on_track, heads_up, limit_hit.
+		const pace = apiResponse.pace?.state ? {
+			state: apiResponse.pace.state,
+			runsOutAt: toResetsAt(apiResponse.pace.runs_out_at)
+		} : null;
+
 		return new UsageData({
 			limits,
 			subscriptionTier,
 			extraUsage,
-			creditBalance
+			creditBalance,
+			pace
 		});
 	}
 
@@ -219,53 +226,54 @@ export class UsageData {
 		return limits;
 	}
 
-	// Convert % to estimated tokens remaining for a limit.
-	//
-	// Returns null for two different reasons, and the caller (getLimitingFactor) is right to skip
-	// either way - but only one of them is normal. "This account has no such limit" is expected;
-	// "we ship no ESTIMATED_CAPS entry for this tier" is a config gap that silently drops the limit
-	// out of the messages-left estimate with nothing to show for it. Warn on that one so a missing
-	// tier stops being invisible - same reasoning as the unreadable-picker warning, and the same
-	// shape as the console.warn for an unrecognised scoped limit above.
-	getEstimatedTokensRemaining(limitKey) {
-		const limit = this.limits[limitKey];
-		if (!limit) return null;
-
-		let cap = CONFIG.ESTIMATED_CAPS?.[this.subscriptionTier]?.[limitKey];
-		if (!cap) {
-			warnMissingCapOnce(this.subscriptionTier, limitKey);
-			return null;
-		}
-
-		// During peak hours, session cap is effectively lower
-		if (limitKey === 'session' && isPeakHours()) {
-			cap = cap / CONFIG.PEAK_SESSION_MULTIPLIER;
-		}
-
-		return ((100 - limit.percentage) / 100) * cap;
+	// How far through its window a limit is, as a percentage: where usage would be if it were spent
+	// evenly. The pace marker sits here, so a fill past it means ahead of pace. Derived from the
+	// reset time alone, like the usage page's "Now: day 3 of 7" marker, which also hides below 1%.
+	getWindowElapsed(limitKey, now = Date.now()) {
+		const pct = this.windowElapsedPct(limitKey, now);
+		return pct >= 1 ? pct : null;
 	}
 
-	// Find which limit will run out first given a message cost
-	getLimitingFactor(messageCost) {
-		if (!messageCost || messageCost <= 0) return null;
+	// The same share, unrounded and without the 1% floor; null with no window to measure (no such
+	// limit, extra usage, or a reset time already past).
+	windowElapsedPct(limitKey, now = Date.now()) {
+		const windowMs = LIMIT_WINDOW_MS[limitKey];
+		const resetsAt = this.limits[limitKey]?.resetsAt;
+		if (!windowMs || !resetsAt || resetsAt <= now) return null;
+		return Math.max(0, (1 - (resetsAt - now) / windowMs) * 100);
+	}
 
-		let minMessages = Infinity;
-		let limitingKey = null;
+	// Is this limit being used faster than its window passes? Its bar turns amber, past its pace
+	// marker. The all-models weekly limit follows claude.ai's own projection, the one the stat line
+	// reports, so that bar and "On track" / "Run out in" never disagree. The others (the session, the
+	// per-model weeklies), which claude.ai projects nothing for, compare usage with the share of the
+	// window gone, past a margin.
+	isAheadOfPace(limitKey, now = Date.now()) {
+		if (limitKey === 'weekly' && this.pace) return this.pace.state === 'heads_up';
+		const used = this.limits[limitKey]?.percentage;
+		const elapsed = this.windowElapsedPct(limitKey, now);
+		return used != null && elapsed !== null && used - elapsed >= AHEAD_OF_PACE_MARGIN;
+	}
 
-		for (const [key, limit] of Object.entries(this.limits)) {
-			if (!limit) continue;
-
-			const tokensRemaining = this.getEstimatedTokensRemaining(key);
-			if (tokensRemaining === null) continue;
-
-			const messagesLeft = tokensRemaining / messageCost;
-			if (messagesLeft < minMessages) {
-				minMessages = messagesLeft;
-				limitingKey = key;
-			}
+	// What the composer's stat line says about running out, for this model:
+	//   { kind: 'credits' }               spending usage credits: messages the balance covers
+	//   { kind: 'runOut', at, weekly }    claude.ai projects the week runs out at `at`, before its reset
+	//   { kind: 'onTrack', weekly }       claude.ai projects the week lasts
+	//   null                              nothing: a limit is already hit (the reset timer says when it
+	//                                     comes back), the model is credit-funded with no credits left
+	//                                     (the plan's pace says nothing about it), or no pace was sent
+	// The projection is about the all-models weekly limit. `weekly` is that limit's percentage when
+	// the line's own limit is another one (the session, or a per-model weekly), so the outlook can
+	// say what it is about; null when the line already shows the weekly limit.
+	getStatOutlook(modelName) {
+		if (this.isSpendingCredits(modelName) && this.hasExtraUsage()) return { kind: 'credits' };
+		if (!this.pace || this.isLimitHit(modelName) || this.isModelCreditFunded(modelName)) return null;
+		const weekly = this.getPrimaryLimit(modelName)?.key === 'weekly' ? null : this.limits.weekly?.percentage ?? null;
+		switch (this.pace.state) {
+			case 'limit_hit': return null;
+			case 'heads_up': return this.pace.runsOutAt ? { kind: 'runOut', at: this.pace.runsOutAt, weekly } : null;
 		}
-
-		return limitingKey ? { key: limitingKey, messagesLeft: minMessages } : null;
+		return { kind: 'onTrack', weekly };
 	}
 
 	// Get all active limits for sidebar display
@@ -293,7 +301,8 @@ export class UsageData {
 		return this.getActiveLimits().length === 0 && !this.hasExtraUsageConfigured();
 	}
 
-	// For chat area: most constraining weekly-type limit (for marker)
+	// Most constraining weekly-type limit for a model: the stat line's limit on a plan with no
+	// session limit (getPrimaryLimit), and part of "is a limit this model draws on hit" (isLimitHit).
 	// model: optional model name string (e.g. "Sonnet", "Opus") to filter relevant limits
 	getBindingWeeklyLimit(model) {
 		const keys = ['weekly'];
@@ -402,6 +411,11 @@ export class UsageData {
 	isSpendingCredits(modelName) {
 		if (!this.hasExtraUsageConfigured()) return false;
 		if (this.isModelCreditFunded(modelName)) return true;
+		return this.isLimitHit(modelName);
+	}
+
+	// Is a plan limit this model draws on maxed: the session, or its binding weekly limit?
+	isLimitHit(modelName) {
 		return this.limits.session?.percentage >= 100 ||
 			this.getBindingWeeklyLimit(modelName)?.percentage >= 100;
 	}
@@ -413,7 +427,8 @@ export class UsageData {
 			extraUsage: this.extraUsage,
 			creditBalance: this.creditBalance,
 			extraUsageAgainstLimit: this.extraUsageAgainstLimit,
-			orgId: this.orgId
+			orgId: this.orgId,
+			pace: this.pace
 		};
 	}
 

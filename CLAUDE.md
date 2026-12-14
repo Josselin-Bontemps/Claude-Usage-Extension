@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Ce dépôt est un fork de [lugia19/Claude-Usage-Extension](https://github.com/lugia19/Claude-Usage-Extension). Ses différences avec l'origine sont décrites en tête de `docs/INSTALLATION.md` : pas de demande de don, barre latérale épurée, pas de carte flottante, repère de temps écoulé, nom « Claude Usage Tracker (local) », variante Claude Desktop.
+Ce dépôt est un fork de [lugia19/Claude-Usage-Extension](https://github.com/lugia19/Claude-Usage-Extension). Ses différences avec l'origine sont décrites en tête de `docs/INSTALLATION.md` : pas de demande de don, barre latérale épurée, pas de carte flottante, repère de temps écoulé dans le popup, nom « Claude Usage Tracker (local) », variante Claude Desktop.
 
 Quand une réponse dépend de l'heure (heures de pointe, réinitialisation d'une limite…), lire l'heure actuelle avec `date` au lieu de la supposer. Ne pas supposer non plus le fuseau horaire de l'utilisateur : le lui demander s'il n'est pas connu.
 
@@ -43,13 +43,7 @@ Demande type : « Nouvelle version d'origine X.Y.Z : synchronise ».
 
 ## Points d'attention
 
-- **Repère de temps écoulé** (`limitElapsedFraction` dans `shared/dataclasses.js`, `setElapsed` et `clearElapsed` dans `content-components/content_utils.js`, `.ut-elapsed-marker` dans `tracker-styles.css`). Quand l'origine touche aux barres de limite ou au compteur de la zone de chat, vérifier que le repère :
-  - reste dans la piste de chaque barre (`.ut-progress-track` en `position: relative`) ;
-  - suit dans la zone de chat la limite affichée par la barre (session de 5 heures, ou limite hebdomadaire la plus avancée sur un forfait sans session) ;
-  - disparaît pendant la dépense de crédits ;
-  - reste visible sur le fond de la piste, en thème clair comme sombre.
-
-  Une fusion sans conflit peut casser ces points sans que rien ne le signale.
+- **Repère de temps écoulé** : depuis la version d'origine 6.5.0, la barre latérale et la zone de chat utilisent le repère de rythme de l'origine (`setMarker`, `.ut-pace-marker`, `UsageData.getWindowElapsed`), qui remplace celui du fork (`setElapsed`, `clearElapsed`, retirés). Ne pas les rétablir : les deux traits se superposeraient. Il ne reste au fork que celui du popup (`limitElapsedFraction` dans `shared/dataclasses.js`, `createProgressBar` dans `popup.js`, `.ut-elapsed-marker` dans `tracker-styles.css`, avec `.ut-progress-track` en `position: relative`). Quand l'origine touche à ces fonctions, vérifier que le popup garde son repère : `limitElapsedFraction` s'appuie sur `LIMIT_WINDOW_MS`, que l'origine définit aussi.
 - **Traductions** : toute clé ajoutée par le fork existe dans `i18n/en.js` et `i18n/fr.js` (par exemple `usage.tooltip_elapsed`).
 - **Fichiers propres au fork** : `.github/workflows/build-crx.yml`, `docs/`, `windows/` et `linux/` n'existent pas dans l'origine ou n'y ont pas cet usage. Ne pas les écraser.
 - **Paquet publié** : le workflow exclut `scripts/`, `docs/`, `windows/`, `linux/`, `CLAUDE.md` et les `.translations.json` (manifestes du script de traduction de l'origine). Un nouveau dossier de développement ajouté par l'origine doit être exclu aussi.
